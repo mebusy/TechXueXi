@@ -69,7 +69,7 @@ def start_learn(uid, name):
             gl.pushprint("web模式跳过自动获取二维码,请手动点击添加按钮", chat_id=uid)
             print(color.red("【#️⃣】 若直接退出请运行：webserverListener.py"))
             return
-        driver_login = Mydriver()
+        driver_login = Mydriver(for_login=True)
         cookies = driver_login.login()
         driver_login.quit()
         # cookies = login()
@@ -197,7 +197,7 @@ def add_user(chat_id=None):
         "请登录（登录方式请仔细阅读文档，如果觉得这是让你下载，就是你没仔细读文档）：",
         chat_id=chat_id,
     )
-    driver_login = Mydriver()
+    driver_login = Mydriver(for_login=True)
     cookies = driver_login.login(chat_id)
     driver_login.quit()
     # cookies = login(chat_id=chat_id)

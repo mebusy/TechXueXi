@@ -163,7 +163,7 @@ class title_of_login:
 
 class Mydriver:
 
-    def __init__(self, noimg=True, nohead=True):
+    def __init__(self, noimg=True, nohead=True, for_login=False):
         self.web = WebHandler()
         nohead = gl.nohead
         mydriver_log = ""
@@ -192,7 +192,10 @@ class Mydriver:
             self.options.add_argument("--mute-audio")  # 关闭声音
             self.options.add_argument("--window-position=700,0")
             self.options.add_argument("--log-level=3")
-            self.options.add_argument("--user-agent={}".format(user_agent.getheaders()))
+            if not for_login:
+                self.options.add_argument(
+                    "--user-agent={}".format(user_agent.getheaders())
+                )
             self.options.add_experimental_option(
                 "excludeSwitches", ["enable-automation"]
             )  # 绕过js检测
@@ -268,41 +271,24 @@ class Mydriver:
     def get_cookie_from_network(self, chat_id=None):
         print("正在打开二维码登陆界面,请稍后")
         self.web_log("正在打开二维码登陆界面,请稍后")
-        self.driver.get("https://pc.xuexi.cn/points/login.html")
-        try:
-            remover = WebDriverWait(self.driver, 30, 0.2).until(
-                lambda driver: driver.find_element_by_class_name("redflagbox")
-            )
-        except exceptions.TimeoutException:
-            print("网络缓慢，请重试")
-        else:
-            self.driver.execute_script("arguments[0].remove()", remover)
-        try:
-            remover = WebDriverWait(self.driver, 30, 0.2).until(
-                lambda driver: driver.find_element_by_class_name("layout-header")
-            )
-        except exceptions.TimeoutException:
-            print("当前网络缓慢...")
-        else:
-            self.driver.execute_script("arguments[0].remove()", remover)
-        try:
-            remover = WebDriverWait(self.driver, 30, 0.2).until(
-                lambda driver: driver.find_element_by_class_name("layout-footer")
-            )
-        except exceptions.TimeoutException:
-            print("当前网络缓慢...")
-        else:
-            self.driver.execute_script("arguments[0].remove()", remover)
-            # 修改了适配新版本的二维码的滚动位置
-            self.driver.execute_script(
-                "window.scrollTo(document.body.scrollWidth/2 - 200 , 400)"
-            )
+        qcbase64 = self.open_login_page()
+        if not qcbase64:
+            msg = "登录二维码加载失败，请检查网络和浏览器控制台后重试"
+            print(msg)
+            self.web_log(msg)
+            return None
+        self.driver.execute_script(
+            "document.querySelectorAll('.redflagbox, .layout-header, .layout-footer')"
+            ".forEach(function(element) { element.remove(); });"
+            "window.scrollTo(document.body.scrollWidth/2 - 200, 400);"
+        )
         qrurl = ""
-        qcbase64 = ""
         # 取出iframe中二维码，并发往钉钉
         if gl.nohead == True or cfg_get("addition.SendLoginQRcode", 0) == 1:
             print("二维码将发往机器人...\n" + "=" * 60)
-            qrurl, qcbase64 = self.sendmsg(chat_id)
+            qrurl, qcbase64 = self.sendmsg(chat_id, qcbase64)
+        else:
+            qcbase64 = ""
 
         # 扫码登录后删除二维码和登录链接 准备
         web_qr_url = web_db.session.query(WebQrUrl).filter_by(url=qcbase64).first()
@@ -374,8 +360,9 @@ class Mydriver:
     def web_log(self, send_log):
         self.web.add_message(send_log)
 
-    def sendmsg(self, chat_id=None):
-        qcbase64 = self.getQRcode()
+    def sendmsg(self, chat_id=None, qcbase64=None):
+        if qcbase64 is None:
+            qcbase64 = self.getQRcode()
         # 发送二维码
         gl.send_qrbase64(qcbase64)
         # 发送链接
@@ -387,6 +374,22 @@ class Mydriver:
         gl.pushprint(qrurl, chat_id)
         return qrurl, qcbase64
 
+    def open_login_page(self):
+        self.driver.set_page_load_timeout(25)
+        try:
+            for attempt in range(1, 4):
+                try:
+                    self.driver.get("https://pc.xuexi.cn/points/login.html")
+                except exceptions.TimeoutException:
+                    print("登录页面加载超时，检查二维码是否已显示...")
+                qr_code = self.getQRcode()
+                if qr_code:
+                    return qr_code
+                print("登录二维码未加载（第 {}/3 次）".format(attempt))
+        finally:
+            self.driver.set_page_load_timeout(300)
+        return None
+
     def getQRcode(self):
         try:
             # 获取iframe内的二维码
@@ -395,15 +398,15 @@ class Mydriver:
                     lambda driver: driver.find_element_by_id("ddlogin-iframe")
                 )
             )
-            img = WebDriverWait(self.driver, 30, 0.2).until(
-                lambda driver: driver.find_element_by_tag_name("img")
+            return WebDriverWait(self.driver, 30, 0.2).until(
+                lambda driver: driver.find_element_by_tag_name("img").get_attribute(
+                    "src"
+                )
             )
-            path = img.get_attribute("src")
-            self.driver.switch_to.default_content()
         except exceptions.TimeoutException:
             print("当前网络缓慢...")
-        else:
-            return path
+        finally:
+            self.driver.switch_to.default_content()
 
     def login(self, chat_id=None):
         # 调用前要先尝试从cookie加载，失败再login
