@@ -10,3 +10,5 @@ startTech.bat
 .venv
 SourcePackages/chrome
 SourcePackages/chromedriver
+/tests
+.DS_Store
