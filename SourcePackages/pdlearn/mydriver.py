@@ -4,6 +4,7 @@ import os
 import random
 import re
 import string
+import sys
 import time
 import uuid
 from typing import Any, List
@@ -227,6 +228,7 @@ class Mydriver:
 
             # ==================== 寻找 chromedriver ====================
             chromedriver_paths = [
+                os.path.join(os.path.dirname(sys.executable), "chromedriver"),
                 "/opt/homebrew/bin/chromedriver",  # mac arm64
                 "./chrome/chromedriver.exe",  # win
                 "./chromedriver",  # linux

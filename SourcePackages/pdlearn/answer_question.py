@@ -1,6 +1,17 @@
 from pdlearn import globalvar
+import re
 import time
 import random
+
+from bs4 import BeautifulSoup
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 from pdlearn import auto
 from pdlearn import user
 from pdlearn import color
@@ -645,20 +656,211 @@ def answer_question(
         print(quiz_zh_CN[quiz_type] + "答题已满分.")
 
 
+def _daily_fill_tiles(groups, tips):
+    if not groups or len(groups) != len(tips):
+        return False
+
+    selections = []
+    for group, tip in zip(groups, tips):
+        tiles = group.find_elements(By.CSS_SELECTOR, ".fill-answer-hover")
+        if any("fill-answer-click" in tile.get_attribute("class").split() for tile in tiles):
+            return False
+        words = ["".join(tile.text.split()) for tile in tiles]
+
+        def find_orders(remaining, used=()):
+            if not remaining:
+                yield used
+                return
+            for index, word in enumerate(words):
+                if word and index not in used and remaining.startswith(word):
+                    yield from find_orders(remaining[len(word):], (*used, index))
+
+        orders = find_orders("".join(tip.split()))
+        order = next(orders, None)
+        if not order or next(orders, None) is not None:
+            return False
+        selections.extend(tiles[index] for index in order)
+
+    for tile in selections:
+        tile.click()
+    return True
+
+
 def daily(cookies, scores, driver_default=None):
-    quiz_type = "daily"
-    score_all = const.daily_all
-    quiz_xpath = '//*[@id="app"]/div/div[2]/div/div[3]/div[2]/div[5]/div[2]/div[2]/div'
-    category_xpath = '//*[@id="app"]/div/div[2]/div/div[4]/div[1]/div[1]'
-    answer_question(
-        quiz_type,
-        cookies,
-        scores,
-        score_all,
-        quiz_xpath,
-        category_xpath,
-        driver_default=driver_default,
+    if scores["daily"] >= const.daily_all:
+        print("每日答题已满分.")
+        return
+
+    driver_ans = driver_default if driver_default is not None else Mydriver()
+    browser = driver_ans.driver
+    wait = WebDriverWait(
+        browser, 20, ignored_exceptions=(StaleElementReferenceException,)
     )
+    action_button = ".action-row .next-btn"
+    captcha = ".nc-mask-display, #JS_aliyun-captcha-dialog.show"
+
+    def visible(context, selector):
+        return next(
+            (e for e in context.find_elements(By.CSS_SELECTOR, selector) if e.is_displayed()),
+            None,
+        )
+
+    def quiz_state(context):
+        if visible(context, captcha):
+            return "验证", None
+        if visible(context, ".practice-result"):
+            return "结果", None
+        body = visible(context, ".question .q-body")
+        button = visible(context, action_button)
+        if body and button:
+            return "".join(button.text.split()), body.text
+
+    def wait_for_verification():
+        if gl.nohead:
+            print("每日答题出现滑块验证，本次答题结束。")
+            return False
+        print("请在浏览器中手动完成滑块验证（最多等待 120 秒）。")
+        WebDriverWait(browser, 120).until(lambda b: not visible(b, captcha))
+        return True
+
+    def changed(context):
+        # 确认和继续使用同一个按钮，需等按钮文字或题目实际更新。
+        current = quiz_state(context)
+        return current if current and current != state else None
+
+    step = "加载题目"
+    try:
+        driver_ans.get_url("https://pc.xuexi.cn/notFound.html")
+        driver_ans.set_cookies(cookies)
+        driver_ans.get_url("https://pc.xuexi.cn/points/exam-practice.html")
+        state = wait.until(quiz_state)
+
+        while state[0] != "结果":
+            action, question = state
+            if action == "验证":
+                step = "等待手动验证"
+                if not wait_for_verification():
+                    return
+                state = wait.until(quiz_state)
+                continue
+            elif action == "确定":
+                step = "读取题目和提示"
+                category = browser.find_element(By.CSS_SELECTOR, ".question .q-header").text
+                tips = []
+                merged_tips = []
+                tip_button = visible(browser, ".question .tips")
+                if tip_button:
+                    tip_button.click()
+                    try:
+                        popover = wait.until(lambda b: visible(b, ".ant-popover .line-feed"))
+                        tips = [
+                            tag.text.strip()
+                            for tag in popover.find_elements(By.TAG_NAME, "font")
+                            if tag.text.strip()
+                        ]
+                        if "填空题" in category:
+                            markup = popover.get_attribute("innerHTML") or ""
+                            # 同一空的高亮答案可能被拆成相邻的 font 标签。
+                            markup = re.sub(r"</font>[\s\u00a0]*<font\b[^>]*>", "", markup, flags=re.I)
+                            merged_tips = [
+                                tag.get_text(strip=True)
+                                for tag in BeautifulSoup(markup, "html.parser").find_all("font")
+                                if tag.get_text(strip=True)
+                            ]
+                    finally:
+                        tip_button.click()
+                if not tips:
+                    tips = search_answer(question or "")
+
+                answered = False
+                if "点选填空题" in category or visible(browser, ".question .fill-answer-hover"):
+                    groups = browser.find_elements(By.CSS_SELECTOR, ".question .q-answers > div")
+                    if len(groups) != len(tips) and len(groups) == len(merged_tips):
+                        tips = merged_tips
+                    answered = _daily_fill_tiles(groups, tips)
+                    if not answered:
+                        print(f"每日答题：无法匹配点选填空（{len(groups)} 个空，{len(tips)} 段提示）。")
+                elif "填空题" in category:
+                    fields = [
+                        e for e in browser.find_elements(By.CSS_SELECTOR, ".question input")
+                        if e.is_displayed() and e.is_enabled()
+                    ]
+                    if len(fields) != len(tips) and len(fields) == len(merged_tips):
+                        tips = merged_tips
+                    if fields and len(fields) == len(tips):
+                        for field, tip in zip(fields, tips):
+                            field.clear()
+                            field.send_keys(tip)
+                        answered = True
+                    else:
+                        print(f"每日答题：{len(fields)} 个输入框与 {len(tips)} 段提示无法匹配。")
+                elif "单选题" in category or "多选题" in category:
+                    options = browser.find_elements(By.CSS_SELECTOR, ".question .choosable")
+                    normalized_tips = ["".join(tip.split()) for tip in tips if tip.strip()]
+                    names = {name for tip in normalized_tips for name in re.findall(r"“([^”]{2,})”", tip)}
+                    ordered_tip = re.sub(r"[、，,]", "", "".join(normalized_tips))
+                    matches = []
+                    names_matches = []
+                    ordered_matches = []
+                    for option in options:
+                        text = "".join(re.sub(r"^[A-Z][.．、]\s*", "", option.text).split())
+                        if text and any(text in tip or tip in text for tip in normalized_tips):
+                            matches.append(option)
+                        if len(names) >= 2 and all(name in text for name in names):
+                            names_matches.append(option)
+                        if len(normalized_tips) > 1 and re.sub(r"[、，,]", "", text) == ordered_tip:
+                            ordered_matches.append(option)
+                    if "单选题" in category:
+                        matches = ordered_matches or matches or names_matches
+                    if matches and ("多选题" in category or len(matches) == 1):
+                        for option in matches:
+                            option.click()
+                        answered = True
+                    else:
+                        print("每日答题：无法从提示或题库确定选项。")
+                else:
+                    print(f"每日答题：暂不支持自动处理「{category}」。")
+
+                if not answered:
+                    if gl.nohead:
+                        print("无头模式无法手动作答，本次答题结束。")
+                        return
+                    step = "等待手动作答"
+                    print("请在浏览器中完成本题并点击「确定」（最多等待 120 秒）。")
+                    state = WebDriverWait(browser, 120).until(changed)
+                    continue
+
+                step = "确认本题"
+                driver_ans.check_delay()
+            elif action in ("下一题", "完成", "交卷", "提交", "查看结果"):
+                step = action
+            else:
+                print(f"每日答题：未识别的按钮「{action}」，停止提交。")
+                return
+            clickable = EC.element_to_be_clickable((By.CSS_SELECTOR, action_button))
+            while True:
+                try:
+                    wait.until(clickable).click()
+                    break
+                except ElementClickInterceptedException:
+                    if not visible(browser, captcha):
+                        print(f"每日答题：{step}按钮被页面弹层遮挡，已停止。")
+                        return
+                    step = "等待手动验证"
+                    if not wait_for_verification():
+                        return
+                    if wait.until(quiz_state) != state:
+                        break
+
+            state = wait.until(changed)
+
+        _, updated = show_score(cookies)
+        print(f"每日答题结束，当前积分：{updated['daily']} / {const.daily_all}")
+    except TimeoutException:
+        print(f"每日答题：{step}超时，已停止（页面：{browser.title}）。")
+    finally:
+        if driver_default is None:
+            driver_ans.quit()
 
 
 def weekly(cookies, scores, driver_default=None):
